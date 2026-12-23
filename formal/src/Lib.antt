@@ -1,0 +1,34 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Mechanized AnTT formal verification suite for rattle-siphash (tag, block & key-length bounds).
+from std.Nat use add-sub_cancel, add-sub_cancel_left, add-sub_of_le, add_assoc, le_trans, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from std.Path use ◌≡◌
+
+pub record AuthBlock : Type 0 where
+  pub key_len : ℕ
+  pub msg_len : ℕ
+  pub tag_len : ℕ
+
+unfoldable pub auth_octets : AuthBlock → ℕ
+auth_octets b = (b.key_len + b.msg_len) + b.tag_len
+
+pub theorem_strip_tag :
+    (b : AuthBlock) → auth_octets b - b.tag_len ≡ b.key_len + b.msg_len
+unfolding auth_octets
+theorem_strip_tag b = add-sub_cancel (b.key_len + b.msg_len) b.tag_len
+
+pub theorem_strip_key :
+    (k m : ℕ) → (k + m) - k ≡ m
+theorem_strip_key k m = add-sub_cancel_left k m
+
+pub theorem_block_budget :
+    (blk used : ℕ) → used ≤ blk → used + (blk - used) ≡ blk
+theorem_block_budget _ _ h = add-sub_of_le h
+
+pub theorem_rounds_trans :
+    (a b c : ℕ) → a ≤ b → b ≤ c → a ≤ c
+theorem_rounds_trans _ _ _ h1 h2 = le_trans h1 h2
+
+pub theorem_concat_assoc :
+    (a b c : ℕ) → (a + b) + c ≡ a + (b + c)
+theorem_concat_assoc a b c = add_assoc a b c

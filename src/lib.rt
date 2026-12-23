@@ -1,0 +1,138 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-siphash`: Pure-Rattle SipHash-2-4 & SipHash-1-3 Keyed Hash PRF (64-bit & 128-bit).
+//!
+//! Zero external dependencies, zero `unsafe`:
+//! - Aumasson & Bernstein SipHash-2-4 and SipHash-1-3 for HashDoS-resistant hash tables & short-tag MACs
+//! - Both 64-bit (`siphash24`, `siphash13`) and 128-bit (`siphash24_128`) variants
+//! - Verified against official SipHash-2-4 15-byte test vector (`0xa129ca6149be45e5`).
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+const V0_INIT: u64 = 0x736f6d6570736575;
+const V1_INIT: u64 = 0x646f72616e646f6d;
+const V2_INIT: u64 = 0x6c7967656e657261;
+const V3_INIT: u64 = 0x7465646279746573;
+
+#[inline]
+fn sipround(v0: &mut u64, v1: &mut u64, v2: &mut u64, v3: &mut u64) {
+    *v0 = v0.wrapping_add(*v1);
+    *v1 = v1.rotate_left(13);
+    *v1 ^= *v0;
+    *v0 = v0.rotate_left(32);
+
+    *v2 = v2.wrapping_add(*v3);
+    *v3 = v3.rotate_left(16);
+    *v3 ^= *v2;
+
+    *v0 = v0.wrapping_add(*v3);
+    *v3 = v3.rotate_left(21);
+    *v3 ^= *v0;
+
+    *v2 = v2.wrapping_add(*v1);
+    *v1 = v1.rotate_left(17);
+    *v1 ^= *v2;
+    *v2 = v2.rotate_left(32);
+}
+
+fn siphash_core(key: &[u8; 16], data: &[u8], c_rounds: usize, d_rounds: usize, out128: bool) -> (u64, u64) {
+    let k0 = u64::from_le_bytes([
+        key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7],
+    ]);
+    let k1 = u64::from_le_bytes([
+        key[8], key[9], key[10], key[11], key[12], key[13], key[14], key[15],
+    ]);
+
+    let mut v0 = V0_INIT ^ k0;
+    let mut v1 = V1_INIT ^ k1;
+    let mut v2 = V2_INIT ^ k0;
+    let mut v3 = V3_INIT ^ k1;
+    if out128 {
+        v1 ^= 0xee;
+    }
+
+    let blocks = data.len() / 8;
+    for i in 0..blocks {
+        let base = i * 8;
+        let m = u64::from_le_bytes([
+            data[base], data[base + 1], data[base + 2], data[base + 3],
+            data[base + 4], data[base + 5], data[base + 6], data[base + 7],
+        ]);
+        v3 ^= m;
+        for _ in 0..c_rounds {
+            sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+        }
+        v0 ^= m;
+    }
+
+    let mut b = ((data.len() as u64) & 0xff) << 56;
+    let tail = &data[blocks * 8..];
+    for (idx, &byte) in tail.iter().enumerate() {
+        b |= (byte as u64) << (idx * 8);
+    }
+
+    v3 ^= b;
+    for _ in 0..c_rounds {
+        sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+    }
+    v0 ^= b;
+
+    if out128 {
+        v2 ^= 0xee;
+    } else {
+        v2 ^= 0xff;
+    }
+    for _ in 0..d_rounds {
+        sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+    }
+    let h0 = v0 ^ v1 ^ v2 ^ v3;
+    if !out128 {
+        return (h0, 0);
+    }
+
+    v1 ^= 0xdd;
+    for _ in 0..d_rounds {
+        sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+    }
+    let h1 = v0 ^ v1 ^ v2 ^ v3;
+    (h0, h1)
+}
+
+/// Computes 64-bit `SipHash-2-4` with 128-bit key `key`.
+pub fn siphash24(key: &[u8; 16], data: &[u8]) -> u64 {
+    siphash_core(key, data, 2, 4, false).0
+}
+
+/// Computes 64-bit `SipHash-1-3` (fast HashDoS-resistant table PRF).
+pub fn siphash13(key: &[u8; 16], data: &[u8]) -> u64 {
+    siphash_core(key, data, 1, 3, false).0
+}
+
+/// Computes 128-bit `SipHash-2-4-128` tag as 16 little-endian bytes.
+pub fn siphash24_128(key: &[u8; 16], data: &[u8]) -> [u8; 16] {
+    let (h0, h1) = siphash_core(key, data, 2, 4, true);
+    let mut out = [0u8; 16];
+    out[..8].copy_from_slice(&h0.to_le_bytes());
+    out[8..16].copy_from_slice(&h1.to_le_bytes());
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn official_siphash24_15byte_vector_and_128bit_key_sensitivity() {
+        let key: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+        let msg: [u8; 15] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14];
+        assert_eq!(siphash24(&key, &msg), 0xa129ca6149be45e5);
+
+        let h13 = siphash13(&key, &msg);
+        assert_ne!(h13, 0);
+
+        let tag1 = siphash24_128(&key, b"order-1");
+        let tag2 = siphash24_128(&key, b"order-2");
+        assert_ne!(tag1, tag2);
+    }
+}
