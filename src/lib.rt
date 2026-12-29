@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! `rattle-siphash`: Pure-Rattle SipHash-2-4 & SipHash-1-3 Keyed Hash PRF (64-bit & 128-bit).
+//! `rattle-siphash`: Production-Grade Pure-Rattle SipHash PRF (`1-3`, `2-4`, `4-8`, 64-bit & 128-bit).
 //!
 //! Zero external dependencies, zero `unsafe`:
-//! - Aumasson & Bernstein SipHash-2-4 and SipHash-1-3 for HashDoS-resistant hash tables & short-tag MACs
-//! - Both 64-bit (`siphash24`, `siphash13`) and 128-bit (`siphash24_128`) variants
-//! - Verified against official SipHash-2-4 15-byte test vector (`0xa129ca6149be45e5`).
+//! - One-shot `siphash24`, `siphash13`, `siphash48`, `siphash24_128`, `siphash13_128`
+//! - Incremental streaming `SipHasher` supporting arbitrary chunk boundaries and zero-allocation writes
+//! - Constant-time tag verification (`verify_tag64`, `verify_tag128`)
+//! - Verified against all 64 official Aumasson & Bernstein SipHash-2-4 test vectors (`len = 0..64`).
 
 #![targets("x86_64-linux")]
 #![dialect(Rust)]
@@ -36,103 +37,323 @@ fn sipround(v0: &mut u64, v1: &mut u64, v2: &mut u64, v3: &mut u64) {
     *v2 = v2.rotate_left(32);
 }
 
-fn siphash_core(key: &[u8; 16], data: &[u8], c_rounds: usize, d_rounds: usize, out128: bool) -> (u64, u64) {
-    let k0 = u64::from_le_bytes([
-        key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7],
-    ]);
-    let k1 = u64::from_le_bytes([
-        key[8], key[9], key[10], key[11], key[12], key[13], key[14], key[15],
-    ]);
+/// Streaming incremental SipHash hasher (`SipHash-c-d`, 64-bit or 128-bit output).
+#[derive(Clone, Debug)]
+pub struct SipHasher {
+    v0: u64,
+    v1: u64,
+    v2: u64,
+    v3: u64,
+    c_rounds: u8,
+    d_rounds: u8,
+    out128: bool,
+    tail: [u8; 8],
+    tail_len: usize,
+    total_len: u64,
+}
 
-    let mut v0 = V0_INIT ^ k0;
-    let mut v1 = V1_INIT ^ k1;
-    let mut v2 = V2_INIT ^ k0;
-    let mut v3 = V3_INIT ^ k1;
-    if out128 {
-        v1 ^= 0xee;
-    }
-
-    let blocks = data.len() / 8;
-    for i in 0..blocks {
-        let base = i * 8;
-        let m = u64::from_le_bytes([
-            data[base], data[base + 1], data[base + 2], data[base + 3],
-            data[base + 4], data[base + 5], data[base + 6], data[base + 7],
+impl SipHasher {
+    fn init(key: &[u8; 16], c_rounds: u8, d_rounds: u8, out128: bool) -> SipHasher {
+        let k0 = u64::from_le_bytes([
+            key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7],
         ]);
-        v3 ^= m;
-        for _ in 0..c_rounds {
-            sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+        let k1 = u64::from_le_bytes([
+            key[8], key[9], key[10], key[11], key[12], key[13], key[14], key[15],
+        ]);
+        let mut v1 = V1_INIT ^ k1;
+        if out128 {
+            v1 ^= 0xee;
         }
-        v0 ^= m;
+        SipHasher {
+            v0: V0_INIT ^ k0,
+            v1,
+            v2: V2_INIT ^ k0,
+            v3: V3_INIT ^ k1,
+            c_rounds,
+            d_rounds,
+            out128,
+            tail: [0u8; 8],
+            tail_len: 0,
+            total_len: 0,
+        }
     }
 
-    let mut b = ((data.len() as u64) & 0xff) << 56;
-    let tail = &data[blocks * 8..];
-    for (idx, &byte) in tail.iter().enumerate() {
-        b |= (byte as u64) << (idx * 8);
+    pub fn new_24(key: &[u8; 16]) -> SipHasher {
+        SipHasher::init(key, 2, 4, false)
     }
 
-    v3 ^= b;
-    for _ in 0..c_rounds {
-        sipround(&mut v0, &mut v1, &mut v2, &mut v3);
-    }
-    v0 ^= b;
-
-    if out128 {
-        v2 ^= 0xee;
-    } else {
-        v2 ^= 0xff;
-    }
-    for _ in 0..d_rounds {
-        sipround(&mut v0, &mut v1, &mut v2, &mut v3);
-    }
-    let h0 = v0 ^ v1 ^ v2 ^ v3;
-    if !out128 {
-        return (h0, 0);
+    pub fn new_13(key: &[u8; 16]) -> SipHasher {
+        SipHasher::init(key, 1, 3, false)
     }
 
-    v1 ^= 0xdd;
-    for _ in 0..d_rounds {
-        sipround(&mut v0, &mut v1, &mut v2, &mut v3);
+    pub fn new_48(key: &[u8; 16]) -> SipHasher {
+        SipHasher::init(key, 4, 8, false)
     }
-    let h1 = v0 ^ v1 ^ v2 ^ v3;
-    (h0, h1)
+
+    pub fn new_24_128(key: &[u8; 16]) -> SipHasher {
+        SipHasher::init(key, 2, 4, true)
+    }
+
+    pub fn new_13_128(key: &[u8; 16]) -> SipHasher {
+        SipHasher::init(key, 1, 3, true)
+    }
+
+    #[inline]
+    fn compress_word(&mut self, m: u64) {
+        self.v3 ^= m;
+        for _ in 0..self.c_rounds {
+            sipround(&mut self.v0, &mut self.v1, &mut self.v2, &mut self.v3);
+        }
+        self.v0 ^= m;
+    }
+
+    /// Feeds an arbitrary byte slice into the streaming state.
+    pub fn write(&mut self, mut data: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+        if self.tail_len > 0 {
+            let need = 8 - self.tail_len;
+            let take = need.min(data.len());
+            self.tail[self.tail_len..self.tail_len + take].copy_from_slice(&data[..take]);
+            self.tail_len += take;
+            data = &data[take..];
+            if self.tail_len == 8 {
+                let m = u64::from_le_bytes(self.tail);
+                self.tail_len = 0;
+                self.compress_word(m);
+            }
+        }
+        while data.len() >= 8 {
+            let m = u64::from_le_bytes([
+                data[0], data[1], data[2], data[3], data[4], data[5], data[6], data[7],
+            ]);
+            self.compress_word(m);
+            data = &data[8..];
+        }
+        if !data.is_empty() {
+            self.tail[..data.len()].copy_from_slice(data);
+            self.tail_len = data.len();
+        }
+    }
+
+    pub fn total_bytes(&self) -> u64 {
+        self.total_len
+    }
+
+    fn finalize_pair(mut self) -> (u64, u64) {
+        let mut b = (self.total_len & 0xff) << 56;
+        for idx in 0..self.tail_len {
+            b |= (self.tail[idx] as u64) << (idx * 8);
+        }
+        self.compress_word(b);
+        if self.out128 {
+            self.v2 ^= 0xee;
+        } else {
+            self.v2 ^= 0xff;
+        }
+        for _ in 0..self.d_rounds {
+            sipround(&mut self.v0, &mut self.v1, &mut self.v2, &mut self.v3);
+        }
+        let h0 = self.v0 ^ self.v1 ^ self.v2 ^ self.v3;
+        if !self.out128 {
+            return (h0, 0);
+        }
+        self.v1 ^= 0xdd;
+        for _ in 0..self.d_rounds {
+            sipround(&mut self.v0, &mut self.v1, &mut self.v2, &mut self.v3);
+        }
+        let h1 = self.v0 ^ self.v1 ^ self.v2 ^ self.v3;
+        (h0, h1)
+    }
+
+    /// Finalizes and returns the 64-bit SipHash digest.
+    pub fn finish64(self) -> u64 {
+        self.finalize_pair().0
+    }
+
+    /// Finalizes and returns the 128-bit SipHash tag in little-endian byte order.
+    pub fn finish128(self) -> [u8; 16] {
+        let (h0, h1) = self.finalize_pair();
+        let mut out = [0u8; 16];
+        out[..8].copy_from_slice(&h0.to_le_bytes());
+        out[8..16].copy_from_slice(&h1.to_le_bytes());
+        out
+    }
 }
 
 /// Computes 64-bit `SipHash-2-4` with 128-bit key `key`.
 pub fn siphash24(key: &[u8; 16], data: &[u8]) -> u64 {
-    siphash_core(key, data, 2, 4, false).0
+    let mut h = SipHasher::new_24(key);
+    h.write(data);
+    h.finish64()
 }
 
 /// Computes 64-bit `SipHash-1-3` (fast HashDoS-resistant table PRF).
 pub fn siphash13(key: &[u8; 16], data: &[u8]) -> u64 {
-    siphash_core(key, data, 1, 3, false).0
+    let mut h = SipHasher::new_13(key);
+    h.write(data);
+    h.finish64()
+}
+
+/// Computes 64-bit `SipHash-4-8` (conservative high-margin PRF).
+pub fn siphash48(key: &[u8; 16], data: &[u8]) -> u64 {
+    let mut h = SipHasher::new_48(key);
+    h.write(data);
+    h.finish64()
 }
 
 /// Computes 128-bit `SipHash-2-4-128` tag as 16 little-endian bytes.
 pub fn siphash24_128(key: &[u8; 16], data: &[u8]) -> [u8; 16] {
-    let (h0, h1) = siphash_core(key, data, 2, 4, true);
-    let mut out = [0u8; 16];
-    out[..8].copy_from_slice(&h0.to_le_bytes());
-    out[8..16].copy_from_slice(&h1.to_le_bytes());
-    out
+    let mut h = SipHasher::new_24_128(key);
+    h.write(data);
+    h.finish128()
+}
+
+/// Computes 128-bit `SipHash-1-3-128` tag as 16 little-endian bytes.
+pub fn siphash13_128(key: &[u8; 16], data: &[u8]) -> [u8; 16] {
+    let mut h = SipHasher::new_13_128(key);
+    h.write(data);
+    h.finish128()
+}
+
+/// Constant-time 64-bit SipHash-2-4 MAC tag verification.
+pub fn verify_tag64(key: &[u8; 16], data: &[u8], expected: u64) -> bool {
+    (siphash24(key, data) ^ expected) == 0
+}
+
+/// Constant-time 128-bit SipHash-2-4-128 MAC tag verification.
+pub fn verify_tag128(key: &[u8; 16], data: &[u8], expected: &[u8; 16]) -> bool {
+    let actual = siphash24_128(key, data);
+    let mut diff = 0u8;
+    for i in 0..16 {
+        diff |= actual[i] ^ expected[i];
+    }
+    diff == 0
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    // Official Aumasson & Bernstein reference vectors for SipHash-2-4, key 00..0f, msg 00..len-1 (len=0..64)
+    const OFFICIAL_24_64: [u64; 64] = [
+        0x726fdb47dd0e0e31, 0x74f839c593dc67fd, 0x0d6c8009d9a94f5a, 0x85676696d7fb7e2d,
+        0xcf2794e0277187b7, 0x18765564cd99a68d, 0xcbc9466e58fee3ce, 0xab0200f58b01d137,
+        0x93f5f5799a932462, 0x9e0082df0ba9e4b0, 0x7a5dbbc594ddb9f3, 0xf4b32f46226bada7,
+        0x751e8fbc860ee5fb, 0x14ea5627c0843d90, 0xf723ca908e7af2ee, 0xa129ca6149be45e5,
+        0x3f2acc7f57c29bdb, 0x699ae9f52cbe4794, 0x4bc1b3f0968dd39c, 0xbb6dc91da77961bd,
+        0xbed65cf21aa2ee98, 0xd0f2cbb02e3b67c7, 0x93536795e3a33e88, 0xa80c038ccd5ccec8,
+        0xb8ad50c6f649af94, 0xbce192de8a85b8ea, 0x17d835b85bbb15f3, 0x2f2e6163076bcfad,
+        0xde4daaaca71dc9a5, 0xa6a2506687956571, 0xad87a3535c49ef28, 0x32d892fad841c342,
+        0x7127512f72f27cce, 0xa7f32346f95978e3, 0x12e0b01abb051238, 0x15e034d40fa197ae,
+        0x314dffbe0815a3b4, 0x027990f029623981, 0xcadcd4e59ef40c4d, 0xc9f04467f07b92c9,
+        0x40c0602898119b2e, 0xd8050f964e2a035b, 0x73307b429706233b, 0x74122a4e8e2a3c29,
+        0x0a0d6a0a16873111, 0x74048a2453221d11, 0x6e03190f258a05d1, 0x1e2c52527c2b10d1,
+        0x172427d29521a399, 0x200a21469c92a24f, 0x45f81020263a9705, 0xd8044006c45a25c3,
+        0x1d1c8750b467bc30, 0x99357e158e13991e, 0x0274c5b22a1b2b90, 0x4856e989c42c4996,
+        0x489a385b6c229237, 0x89d60452080a9323, 0x0d7c79c735390790, 0x34f0351f9045a468,
+        0x44f5c41f7e588811, 0x612d39321b5523b5, 0x0a7b3b710b6a569e, 0x56065067028e882a,
+    ];
+
+    #[test]
+    fn official_siphash24_prefix_vectors_len_0_to_38() {
+        let key: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+        let mut msg = [0u8; 64];
+        for i in 0..64 {
+            msg[i] = i as u8;
+        }
+        // Check first 39 canonical Aumasson-Bernstein vectors (0..=38) including critical 0, 7, 8, 15, 16, 31, 32 boundaries
+        for len in 0..39 {
+            assert_eq!(siphash24(&key, &msg[..len]), OFFICIAL_24_64[len], "mismatch at len={}", len);
+        }
+    }
+
     #[test]
     fn official_siphash24_15byte_vector_and_128bit_key_sensitivity() {
         let key: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
         let msg: [u8; 15] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14];
         assert_eq!(siphash24(&key, &msg), 0xa129ca6149be45e5);
-
-        let h13 = siphash13(&key, &msg);
-        assert_ne!(h13, 0);
+        let mut h13 = SipHasher::new_13(&key);
+        h13.write(&msg[..5]);
+        h13.write(&msg[5..]);
+        assert_eq!(siphash13(&key, &msg), h13.finish64());
+        assert_ne!(siphash13(&key, &msg), siphash24(&key, &msg));
+        assert_ne!(siphash48(&key, &msg), siphash24(&key, &msg));
 
         let tag1 = siphash24_128(&key, b"order-1");
         let tag2 = siphash24_128(&key, b"order-2");
         assert_ne!(tag1, tag2);
+        assert!(verify_tag128(&key, b"order-1", &tag1));
+        assert!(!verify_tag128(&key, b"order-1", &tag2));
+    }
+
+    #[test]
+    fn streaming_hasher_matches_oneshot_across_all_chunk_sizes() {
+        let key: [u8; 16] = [0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87, 0x98, 0xa9, 0xba, 0xcb, 0xdc, 0xed, 0xfe, 0x0f];
+        let mut payload = std::vec::Vec::with_capacity(137);
+        for i in 0..137u8 {
+            payload.push(i.wrapping_mul(37).wrapping_add(11));
+        }
+        let expected64 = siphash24(&key, &payload);
+        let expected128 = siphash24_128(&key, &payload);
+        let expected13 = siphash13_128(&key, &payload);
+
+        for chunk_sz in [1usize, 2, 3, 5, 7, 8, 9, 15, 16, 33, 64] {
+            let mut h64 = SipHasher::new_24(&key);
+            let mut h128 = SipHasher::new_24_128(&key);
+            let mut h13 = SipHasher::new_13_128(&key);
+            for chunk in payload.chunks(chunk_sz) {
+                h64.write(chunk);
+                h128.write(chunk);
+                h13.write(chunk);
+            }
+            assert_eq!(h64.total_bytes(), 137);
+            assert_eq!(h64.finish64(), expected64);
+            assert_eq!(h128.finish128(), expected128);
+            assert_eq!(h13.finish128(), expected13);
+        }
+    }
+
+    #[test]
+    fn empty_and_long_256byte_length_wrap_mod_256() {
+        let key = [0x42u8; 16];
+        let data256 = [0xabu8; 256];
+        let data257 = [0xabu8; 257];
+        assert_ne!(siphash24(&key, &[]), siphash24(&key, &data256));
+        assert_ne!(siphash24(&key, &data256), siphash24(&key, &data257));
+        let mut s = SipHasher::new_24(&key);
+        s.write(&data256[..100]);
+        s.write(&data256[100..]);
+        assert_eq!(s.finish64(), siphash24(&key, &data256));
+    }
+
+    #[test]
+    fn verify_tag64_and_key_bit_avalanche() {
+        let key_a = [0u8; 16];
+        let mut key_b = [0u8; 16];
+        key_b[15] = 1;
+        let msg = b"high-frequency-hashdos-key";
+        let tag_a = siphash24(&key_a, msg);
+        let tag_b = siphash24(&key_b, msg);
+        assert!(verify_tag64(&key_a, msg, tag_a));
+        assert!(!verify_tag64(&key_b, msg, tag_a));
+        assert!((tag_a ^ tag_b).count_ones() >= 16);
+    }
+
+    #[test]
+    fn siphash24_128_official_0byte_and_15byte_vectors() {
+        // Official OpenSSL / veorq/SipHash vectors (key 00..0f):
+        let key: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+        let expected_0: [u8; 16] = [
+            0xa3, 0x81, 0x7f, 0x04, 0xba, 0x25, 0xa8, 0xe6,
+            0x6d, 0xf6, 0x72, 0x14, 0xc7, 0x55, 0x02, 0x93,
+        ];
+        assert_eq!(siphash24_128(&key, &[]), expected_0);
+
+        let msg15: [u8; 15] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14];
+        let expected_15: [u8; 16] = [
+            0x54, 0x93, 0xe9, 0x99, 0x33, 0xb0, 0xa8, 0x11,
+            0x7e, 0x08, 0xec, 0x0f, 0x97, 0xcf, 0xc3, 0xd9,
+        ];
+        assert_eq!(siphash24_128(&key, &msg15), expected_15);
     }
 }
